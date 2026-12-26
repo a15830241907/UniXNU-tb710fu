@@ -116,7 +116,7 @@ jobs:
                           aid = art['id']
                           name = art['name']
                           expected = art['size_in_bytes']
-                          zip_path = os.path.join(out, f'{name}.zip')
+                          zip_path = os.path.join('/tmp', f'{name}.zip')
                           print(f'downloading artifact {aid} {name} expected={expected}', flush=True)
                           subprocess.check_call([
                               'curl', '-fsSL', '--retry', '5', '--retry-delay', '5',
@@ -130,8 +130,7 @@ jobs:
                               print(f'artifact size mismatch got={got} expected={expected}', flush=True)
                               emit('result', 'failed')
                               sys.exit(1)
-                          extracted = os.path.join(out, 'payload')
-                          os.makedirs(extracted, exist_ok=True)
+                          extracted = out
                           with zipfile.ZipFile(zip_path) as z:
                               members = z.namelist()
                               for member in members:
@@ -154,7 +153,7 @@ jobs:
                               'artifact_name': name,
                               'artifact_size_in_bytes': expected,
                               'zip_sha256': zip_sha,
-                              'wifi_bin': 'payload/wifi/unixnu-wpa_supplicant',
+                              'wifi_bin': 'wifi/unixnu-wpa_supplicant',
                               'wifi_bin_size': os.path.getsize(wifi_bin),
                               'wifi_bin_sha256': bin_sha,
                               'report_exists': os.path.isfile(report),
