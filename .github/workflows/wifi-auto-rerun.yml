@@ -1,0 +1,198 @@
+name: WiFi supplicant auto rerun
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: wifi-supplicant-macos26-auto-rerun
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Poll formal macOS 26 kernel run and rerun after capacity cancel
+        id: watch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TARGET_RUN: '51917083743'
+        shell: bash
+        run: |
+          set -u
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+          import zipfile
+
+          token = os.environ['GH_TOKEN']
+          repo = os.environ['REPO']
+          run_id = int(os.environ['TARGET_RUN'])
+          out = 'watch-result'
+          os.makedirs(out, exist_ok=True)
+
+          def emit(key, value):
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  f.write(f'{key}={value}\n')
+
+          def api(path, method='GET'):
+              req = urllib.request.Request(
+                  'https://api.github.com' + path,
+                  method=method,
+                  headers={
+                      'Authorization': 'Bearer ' + token,
+                      'Accept': 'application/vnd.github+json',
+                      'X-GitHub-Api-Version': '2022-11-28',
+                      'User-Agent': 'tb710fu-wifi-auto-rerun',
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  raw = r.read()
+              return json.loads(raw) if raw.strip() else {}
+
+          # Avoid repeating downloads on later scheduled watcher runs.
+          existing = api(
+              f'/repos/{repo}/actions/artifacts?per_page=100&name=wifi-supplicant-result-{run_id}'
+          ).get('artifacts', [])
+          existing = [a for a in existing if not a.get('expired')]
+          if existing:
+              print('result artifact already exists:', existing[0]['id'], existing[0]['name'], flush=True)
+              emit('result', 'exists')
+              sys.exit(0)
+
+          deadline = time.time() + 345 * 60
+          last_state = None
+          while time.time() < deadline:
+              try:
+                  run = api(f'/repos/{repo}/actions/runs/{run_id}')
+                  jobs = api(f'/repos/{repo}/actions/runs/{run_id}/jobs?per_page=20').get('jobs', [])
+                  job = next((j for j in jobs if j.get('name') == 'kernel'), None)
+                  if job is None:
+                      print('kernel job not listed yet', flush=True)
+                      time.sleep(20)
+                      continue
+                  state = (
+                      run.get('run_attempt'),
+                      job.get('status'),
+                      job.get('conclusion'),
+                      job.get('runner_id'),
+                  )
+                  if state != last_state:
+                      print(
+                          f"attempt={run.get('run_attempt')} run={run.get('status')} "
+                          f"job={job.get('status')} conclusion={job.get('conclusion')} "
+                          f"runner={job.get('runner_id')} started={job.get('started_at')} "
+                          f"completed={job.get('completed_at')}",
+                          flush=True,
+                      )
+                      last_state = state
+
+                  if job.get('status') == 'completed':
+                      conclusion = job.get('conclusion')
+                      runner = job.get('runner_id') or 0
+                      if conclusion == 'success':
+                          arts = api(f'/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100').get('artifacts', [])
+                          arts = [a for a in arts if 'prelink' in a.get('name', '') and not a.get('expired')]
+                          if not arts:
+                              arts = [a for a in api(f'/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100').get('artifacts', []) if not a.get('expired')]
+                          if not arts:
+                              print('SUCCESS but no non-expired artifact found', flush=True)
+                              emit('result', 'failed')
+                              sys.exit(1)
+                          art = arts[0]
+                          aid = art['id']
+                          name = art['name']
+                          expected = art['size_in_bytes']
+                          zip_path = os.path.join(out, f'{name}.zip')
+                          print(f'downloading artifact {aid} {name} expected={expected}', flush=True)
+                          subprocess.check_call([
+                              'curl', '-fsSL', '--retry', '5', '--retry-delay', '5',
+                              '-H', 'Authorization: Bearer ' + token,
+                              '-H', 'Accept: application/vnd.github+json',
+                              '-o', zip_path,
+                              f'https://api.github.com/repos/{repo}/actions/artifacts/{aid}/zip',
+                          ])
+                          got = os.path.getsize(zip_path)
+                          if got != expected:
+                              print(f'artifact size mismatch got={got} expected={expected}', flush=True)
+                              emit('result', 'failed')
+                              sys.exit(1)
+                          extracted = os.path.join(out, 'payload')
+                          os.makedirs(extracted, exist_ok=True)
+                          with zipfile.ZipFile(zip_path) as z:
+                              members = z.namelist()
+                              for member in members:
+                                  if member == 'wifi' or member.startswith('wifi/'):
+                                      z.extract(member, extracted)
+                          wifi_bin = os.path.join(extracted, 'wifi', 'unixnu-wpa_supplicant')
+                          report = os.path.join(extracted, 'wifi', 'wpa_supplicant-report.json')
+                          if not os.path.isfile(wifi_bin):
+                              print('artifact missing wifi/unixnu-wpa_supplicant; members sample:', members[:80], flush=True)
+                              emit('result', 'failed')
+                              sys.exit(1)
+                          with open(zip_path, 'rb') as f:
+                              zip_sha = hashlib.sha256(f.read()).hexdigest()
+                          with open(wifi_bin, 'rb') as f:
+                              bin_sha = hashlib.sha256(f.read()).hexdigest()
+                          result = {
+                              'run_id': run_id,
+                              'run_attempt': run.get('run_attempt'),
+                              'artifact_id': aid,
+                              'artifact_name': name,
+                              'artifact_size_in_bytes': expected,
+                              'zip_sha256': zip_sha,
+                              'wifi_bin': 'payload/wifi/unixnu-wpa_supplicant',
+                              'wifi_bin_size': os.path.getsize(wifi_bin),
+                              'wifi_bin_sha256': bin_sha,
+                              'report_exists': os.path.isfile(report),
+                              'members': members,
+                          }
+                          with open(os.path.join(out, 'result.json'), 'w') as f:
+                              json.dump(result, f, ensure_ascii=False, indent=2)
+                          print('SUCCESS artifact downloaded:', json.dumps(result, ensure_ascii=False), flush=True)
+                          emit('result', 'success')
+                          sys.exit(0)
+
+                      if runner == 0:
+                          print('capacity cancelled without runner; requesting rerun', flush=True)
+                          try:
+                              api(f'/repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs', method='POST')
+                              print('rerun requested', flush=True)
+                          except urllib.error.HTTPError as e:
+                              print('rerun request HTTP error', e.code, e.read().decode('utf-8', 'replace')[:500], flush=True)
+                          time.sleep(25)
+                          last_state = None
+                          continue
+
+                      print(f'job failed with runner={runner} conclusion={conclusion}', flush=True)
+                      emit('result', 'failed')
+                      sys.exit(1)
+              except Exception as e:
+                  print('watch error:', type(e).__name__, str(e)[:500], flush=True)
+              time.sleep(20)
+
+          print('watch window reached 345 minutes; next scheduled watcher will continue', flush=True)
+          emit('result', 'timeout')
+
+      - name: Upload downloaded WiFi supplicant
+        if: steps.watch.outputs.result == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wifi-supplicant-result-51917083743
+          path: watch-result
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
